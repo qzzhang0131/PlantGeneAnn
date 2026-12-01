@@ -1,299 +1,168 @@
+"""Encode inference windows and write chunks consumable by Dataset.load_from_disk."""
+
+import hashlib
+import inspect
 import logging
 import os
 import shutil
-import time
-import uuid
-from typing import Tuple
+import tempfile
+from pathlib import Path
 
-from datasets import (
-    Features,
-    Value,
-    concatenate_datasets,
-    load_dataset,
-    load_from_disk,
-)
+import numpy as np
+import pyarrow as pa
+from datasets import Dataset
 from datasets.utils.logging import disable_progress_bar
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from .constants import CHUNK_TSV_SCHEMA
+from .constants import WINDOW_METADATA_SCHEMA
+from .sequence_extractor import FastaManager, iter_window_blocks
 
 logger = logging.getLogger("PlantGeneAnn.src.sequence_tokenizer")
 
-SHARD_SIZE = 50_000
+# All three released PlantGeneAnn v2 checkpoints ship this character tokenizer.
+# An edited/custom tokenizer still runs directly on the same in-memory windows.
+_CADUCEUS_SOURCE_SHA256 = "78b34ea78052916f435760bdfbb840676b0364fdda22c6e844885495411eb200"
 
 
-# Explicit CSV schema prevents identifiers such as ``000001`` from being
-# inferred as integers and losing their leading zeros. All genomic metadata
-# coordinates are stored as signed int64 values throughout the pipeline.
-CHUNK_TSV_FEATURES = Features(
-    {
-        column_name: Value(dtype_name)
-        for column_name, dtype_name in CHUNK_TSV_SCHEMA
+def _byte_table(tokenizer):
+    if type(tokenizer).__name__ != "CaduceusTokenizer" or getattr(tokenizer, "do_lower_case", False):
+        return None
+    source_path = inspect.getsourcefile(type(tokenizer))
+    if not source_path:
+        return None
+    try:
+        source = Path(source_path).read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    if hashlib.sha256(source.encode("utf-8")).hexdigest() != _CADUCEUS_SOURCE_SHA256:
+        return None
+    # Added tokens can match across bases. Only bracket-prefixed tokens are
+    # safe here; blocks containing a bracket use the actual tokenizer below.
+    if any(
+        not token.startswith("[") or not 0 <= index <= 255
+        for token, index in tokenizer.get_added_vocab().items()
+    ):
+        return None
+    if tokenizer("ACGTNRY")["input_ids"] != [0, 7, 8, 9, 10, 11, 6, 6, 1]:
+        return None
+    ids = {
+        "unknown": int(tokenizer.unk_token_id),
+        "cls": int(tokenizer.cls_token_id),
+        "sep": int(tokenizer.sep_token_id),
     }
-)
+    ids.update({base: int(tokenizer.convert_tokens_to_ids(base)) for base in "ACGTN"})
+    if any(value < 0 or value > 255 for value in ids.values()):
+        return None
+    table = bytearray([ids["unknown"]]) * 256
+    for base in "ACGTN":
+        table[ord(base)] = ids[base]
+    return bytes(table)
 
 
-def _load_chunk_tsv_dataset(tsv_path: str, cache_dir: str):
-    """Load one window TSV with stable, lossless column types.
-
-    In particular, ``chrom_id`` is always parsed as a string so numeric-looking
-    FASTA identifiers retain leading zeros. ``keep_default_na=False`` also
-    preserves identifiers such as ``NA`` as literal strings.
-    """
-
-    raw_dataset = load_dataset(
-        "csv",
-        data_files={"data": tsv_path},
-        split="data",
-        delimiter="\t",
-        features=CHUNK_TSV_FEATURES,
-        keep_default_na=False,
-        cache_dir=cache_dir,
+def _encode_block(block, config, tokenizer, table):
+    """Return one fixed-length row per window, with CLS and SEP included."""
+    length = config.sequence_length
+    sequence = block.sequence  # FastaManager already normalizes case.
+    use_bytes = (
+        table is not None and sequence.isascii()
+        and "[" not in sequence and "\t" not in sequence
     )
+    if use_bytes:
+        encoded = np.frombuffer(sequence.encode("ascii").translate(table), dtype=np.uint8)
+        ids = np.empty((len(block.center_starts), length + 2), dtype=np.uint8)
+        ids[:, 0] = tokenizer.cls_token_id
+        ids[:, -1] = tokenizer.sep_token_id
+        n_id = table[ord("N")]
+    else:
+        windows = []
 
-    missing_columns = set(CHUNK_TSV_FEATURES) - set(raw_dataset.column_names)
-    if missing_columns:
-        raise ValueError(
-            f"Chunk TSV {tsv_path} is missing required metadata columns: "
-            f"{sorted(missing_columns)}"
-        )
+    for row, center_start in enumerate(block.center_starts):
+        window_start = center_start - config.flank_length
+        window_end = window_start + length
+        left_pad = max(0, -window_start)
+        right_pad = max(0, window_end - block.chrom_length)
+        lo = window_start + left_pad - block.sequence_start
+        hi = window_end - right_pad - block.sequence_start
+        if use_bytes:
+            bases = ids[row, 1:-1]
+            bases[:left_pad] = n_id
+            bases[left_pad:length - right_pad] = encoded[lo:hi]
+            bases[length - right_pad:] = n_id
+        else:
+            # The original input formatter removed tabs before tokenization.
+            windows.append("N" * left_pad + sequence[lo:hi].replace("\t", "") + "N" * right_pad)
 
-    chrom_id_feature = raw_dataset.features["chrom_id"]
-    if getattr(chrom_id_feature, "dtype", None) != "string":
-        raise TypeError(
-            f"Chunk TSV {tsv_path} loaded chrom_id with type "
-            f"{chrom_id_feature!r}; expected Value('string')."
-        )
+    if use_bytes:
+        return ids
+    result = tokenizer(windows, padding="max_length", truncation=True, max_length=length + 2)
+    return np.asarray(result["input_ids"], dtype=np.uint8 if table is not None else np.int64)
 
-    invalid_chrom_id_rows = [
-        row_index
-        for row_index, chrom_id in enumerate(raw_dataset["chrom_id"])
-        if not isinstance(chrom_id, str) or not chrom_id
+
+def _record_batch(block, config, ids):
+    size, width = ids.shape
+    first = block.first_global_window
+    local = first % config.chunk_size
+    starts = np.asarray(block.center_starts, dtype=np.int64)
+    metadata = {
+        "global_window_index": range(first, first + size),
+        "chrom_id": [block.chrom_id] * size,
+        "chrom_length": [block.chrom_length] * size,
+        "chrom_index": [block.chrom_index] * size,
+        "chrom_window_index": range(block.first_chrom_window, block.first_chrom_window + size),
+        "center_start": starts,
+        "center_end": starts + config.center_length,
+        "chunk_id": [first // config.chunk_size + 1] * size,
+        "chunk_local_index": range(local, local + size),
+    }
+    columns = [
+        pa.array(metadata[name], type=pa.type_for_alias(dtype))
+        for name, dtype in WINDOW_METADATA_SCHEMA
     ]
-    if invalid_chrom_id_rows:
-        raise ValueError(
-            f"Chunk TSV {tsv_path} contains null, empty, or non-string chrom_id "
-            f"values at rows {invalid_chrom_id_rows[:10]}."
-        )
-
-    return raw_dataset
+    names = [name for name, _ in WINDOW_METADATA_SCHEMA]
+    columns.append(pa.FixedSizeListArray.from_arrays(pa.array(ids.reshape(-1)), width))
+    return pa.RecordBatch.from_arrays(columns, names + ["input_ids"])
 
 
-def _resolve_tokenization_resources(
-    current_rows: int,
-    num_cpu_threads: int,
-) -> Tuple[int, int]:
-    """Return the process count and map batch size for one chunk or shard."""
-
-    rows = int(current_rows)
-    cpu_threads = int(num_cpu_threads)
-    if rows <= 0:
-        raise ValueError("Tokenization input must contain at least one row.")
-    if cpu_threads <= 0:
-        raise ValueError("num_cpu_threads must be positive.")
-
-    num_proc = max(1, min(rows, cpu_threads))
-    batch_size = min(rows, num_proc * 100)
-    return num_proc, batch_size
+def _save_chunk(batches, cache_path, number):
+    output = Path(cache_path) / f"chunk_{number}"
+    # save_to_disk writes multiple files. Publish only a complete dataset,
+    # including when recovering from an interrupted run in an explicit cache.
+    with tempfile.TemporaryDirectory(prefix=f"chunk_{number}.", dir=cache_path) as staging:
+        ready = Path(staging) / "dataset"
+        Dataset(pa.Table.from_batches(batches)).save_to_disk(str(ready))
+        if output.is_dir():
+            shutil.rmtree(output)
+        os.replace(ready, output)
 
 
-class SequenceTokenizer:
-    """Tokenize sequence windows while preserving genomic metadata.
-
-    The input chunk TSV files are generated by ``SequenceExtractor`` and contain
-    one row per model-input window. Only the raw ``sequence`` column is removed
-    after tokenization; all coordinate/order metadata columns are kept in the
-    saved HuggingFace dataset so downstream distributed inference can stream
-    predictions directly into chromosome-level HDF5 coordinates.
-
-    For large chunks (> ``SHARD_SIZE`` rows) the tokenization is split into
-    smaller shards to cap peak memory. Each shard is independently tokenized
-    and saved to disk, then all shards are concatenated into the final chunk
-    dataset. Intermediate shards are always removed after concatenation.
-    """
-
-    def __init__(self, config):
-        self.config = config
-        self.cache_dir = os.path.join(config.cache_path, "datasets")
-        self.shards_root = os.path.join(config.cache_path, "shards")
-        self.shard_run_dir = os.path.join(
-            self.shards_root,
-            f"run_{os.getpid()}_{uuid.uuid4().hex[:12]}",
-        )
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.config.model_path,
-            trust_remote_code=True,
-            use_fast=True,
-        )
-        self.max_len = self.config.sequence_length + 2
-
-    def tokenize_function(self, examples):
-        """Tokenization function for dataset mapping.
-
-        Uses ``return_tensors=None`` so the tokenizer returns plain Python
-        lists instead of PyTorch tensors.  HuggingFace Datasets stores data
-        in Arrow format, which handles Python lists natively -- creating
-        temporary PyTorch tensors only to immediately convert them back is
-        an unnecessary overhead.
-        """
-        tokenized_sequence = self.tokenizer(
-            examples["sequence"],
-            padding="max_length",
-            truncation=True,
-            max_length=self.max_len,
-            return_tensors=None,
-        )["input_ids"]
-        return {"input_ids": tokenized_sequence}
-
-    def _tokenize_shard(self, shard, shard_idx: int, n: int):
-        """Tokenize one shard, save it under the run shard directory, and return its path."""
-        num_proc, batch_size = _resolve_tokenization_resources(
-            len(shard),
-            self.config.num_cpu_threads,
-        )
-        logger.debug(
-            "Chunk %d shard %d tokenization resources: rows=%d, processes=%d, batch_size=%d",
-            n,
-            shard_idx,
-            len(shard),
-            num_proc,
-            batch_size,
-        )
-        tokenized = shard.map(
-            self.tokenize_function,
-            batched=True,
-            batch_size=batch_size,
-            num_proc=num_proc,
-            remove_columns=["sequence"],
-            desc=f"Chunk {n} shard {shard_idx}",
-        )
-        os.makedirs(self.shard_run_dir, exist_ok=True)
-        shard_path = os.path.join(
-            self.shard_run_dir,
-            f"chunk_{n}_shard_{shard_idx}",
-        )
-        tokenized.save_to_disk(shard_path)
-        del tokenized
-        return shard_path
-
-    def tokenize_chromosome(self, n: int, tsv_path: str, output_dir: str) -> int:
-        """Tokenize one chunk TSV and preserve all window metadata columns.
-
-        For chunks with more than ``SHARD_SIZE`` rows the dataset is split
-        into smaller shards to keep peak memory bounded.  Each shard is
-        tokenized independently, saved under the run shard directory, and the
-        final concatenated dataset is written to ``output_dir/chunk_{n}``.
-        Intermediate shards are removed after successful concatenation.
-
-        Returns:
-            Number of sequence windows successfully tokenized in this chunk.
-        """
-        try:
-            raw_dataset = _load_chunk_tsv_dataset(
-                tsv_path=tsv_path,
-                cache_dir=self.cache_dir,
-            )
-
-            total_rows = len(raw_dataset)
-
-            if total_rows <= SHARD_SIZE:
-                num_proc, batch_size = _resolve_tokenization_resources(
-                    total_rows,
-                    self.config.num_cpu_threads,
-                )
-                logger.debug(
-                    "Chunk %d tokenization resources: rows=%d, processes=%d, batch_size=%d",
-                    n,
-                    total_rows,
-                    num_proc,
-                    batch_size,
-                )
-                tokenized_chunk = raw_dataset.map(
-                    self.tokenize_function,
-                    batched=True,
-                    batch_size=batch_size,
-                    num_proc=num_proc,
-                    remove_columns=["sequence"],
-                    desc=f"Tokenizing chunk {n}",
-                )
-                chr_save_path = os.path.join(output_dir, f"chunk_{n}")
-                tokenized_chunk.save_to_disk(chr_save_path)
-                del tokenized_chunk
-            else:
-                shard_paths = []
-                for shard_idx in range(0, total_rows, SHARD_SIZE):
-                    shard = raw_dataset.select(
-                        range(shard_idx, min(shard_idx + SHARD_SIZE, total_rows))
-                    )
-                    shard_path = self._tokenize_shard(
-                        shard, shard_idx // SHARD_SIZE, n
-                    )
-                    shard_paths.append(shard_path)
-                    del shard
-
-                logger.debug(
-                    "Chunk %d: concatenating %d shards (%d rows)",
-                    n, len(shard_paths), total_rows,
-                )
-                shards = [load_from_disk(p) for p in shard_paths]
-                combined = concatenate_datasets(shards)
-                chr_save_path = os.path.join(output_dir, f"chunk_{n}")
-                combined.save_to_disk(chr_save_path)
-                del combined, shards
-
-                for p in shard_paths:
-                    shutil.rmtree(p, ignore_errors=True)
-
-            return total_rows
-
-        except Exception as e:
-            raise RuntimeError(f"Failed to tokenize chunk {n}: {e}") from e
-
-    def process(self, num_chunks: int):
-        """Execute tokenization and log one completion record per chunk.
-
-        HuggingFace Datasets progress bars are disabled so ``load_dataset()``,
-        ``map()``, and ``save_to_disk()`` do not emit per-chunk or per-shard
-        dynamic output. PlantGeneAnn instead reports one stable INFO message
-        after each chunk has been fully tokenized and persisted.
-        """
-        # HuggingFace Datasets 2.15.0 exposes the singular helper from
-        # datasets.utils.logging rather than the newer top-level plural API.
-        disable_progress_bar()
-
-        try:
-            pbar = tqdm(
-                range(num_chunks),
-                desc="Tokenizing chunks",
-                unit="chunk",
-                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]",
-            )
-            for i in pbar:
-                chunk_number = i + 1
-                tsv_path = os.path.join(
-                    self.config.cache_path,
-                    f"chunk_{chunk_number}.tsv",
-                )
-                if os.path.exists(tsv_path):
-                    chunk_start = time.monotonic()
-                    num_windows = self.tokenize_chromosome(
-                        chunk_number,
-                        tsv_path,
-                        self.config.cache_path,
-                    )
-                    elapsed = time.monotonic() - chunk_start
-                    pbar.set_postfix_str(f"chunk_{chunk_number}: {num_windows} windows, {elapsed:.1f}s")
-                else:
-                    logger.warning("TSV file not found for chunk %d", chunk_number)
-            pbar.close()
-        finally:
-            shutil.rmtree(self.shard_run_dir, ignore_errors=True)
-            try:
-                os.rmdir(self.shards_root)
-            except OSError:
-                # The root can contain a different active run, so remove it
-                # only when it is empty.
-                pass
-
-        logger.debug("Tokenization completed")
+def prepare_tokenized_chunks(config):
+    """Build ordered HF chunks directly from indexed FASTA block reads."""
+    disable_progress_bar()
+    tokenizer = AutoTokenizer.from_pretrained(
+        config.model_path, trust_remote_code=True, use_fast=True, local_files_only=True,
+    )
+    table = _byte_table(tokenizer)
+    logger.info("Window encoding: %s", "DNA byte table" if table is not None else type(tokenizer).__name__)
+    with FastaManager(config.input_fasta, cache_path=config.cache_path) as fasta:
+        center = config.center_length
+        manifest = {
+            name: (length, (length + center - 1) // center)
+            for name, length in fasta.get_chromosomes(config.min_chrom_length)
+        }
+        if not manifest:
+            raise ValueError("No valid chromosomes found meeting the criteria")
+        total_windows = sum(windows for _, windows in manifest.values())
+        batches = []
+        number = 0
+        with tqdm(total=total_windows, desc="Preparing inference windows", unit="window") as progress:
+            for block in iter_window_blocks(fasta, manifest, config):
+                ids = _encode_block(block, config, tokenizer, table)
+                batches.append(_record_batch(block, config, ids))
+                end = block.first_global_window + len(block.center_starts)
+                if end % config.chunk_size == 0 or end == total_windows:
+                    number += 1
+                    _save_chunk(batches, config.cache_path, number)
+                    batches.clear()
+                progress.update(len(block.center_starts))
+    return manifest, number

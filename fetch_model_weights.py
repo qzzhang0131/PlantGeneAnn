@@ -6,8 +6,13 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import sys
+from importlib import import_module
 from pathlib import Path
+from threading import Lock, local
+from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
 
 
 MODEL_REPOS = {
@@ -38,6 +43,7 @@ REQUIRED_FILES = (
 )
 
 logger = logging.getLogger("PlantGeneAnn")
+_snapshot_display_lock = Lock()
 
 
 def default_output_dir(model_type: str = DEFAULT_MODEL_TYPE) -> str:
@@ -81,6 +87,97 @@ def validate_model(model_dir: str) -> None:
         raise RuntimeError("Incomplete model download: " + "; ".join(details))
 
 
+def _load_snapshot_downloader() -> Callable[..., str]:
+    """Use Hub's byte updates to render one weight transfer on stderr."""
+    try:
+        from huggingface_hub import file_download, snapshot_download
+        from huggingface_hub.utils import tqdm as hub_tqdm
+        from tqdm.utils import disp_trim
+    except ImportError as error:
+        raise RuntimeError(
+            "huggingface_hub is required; install it with 'pip install huggingface_hub'."
+        ) from error
+
+    worker = local()
+
+    class WeightProgress(hub_tqdm):
+        active = None
+
+        def __init__(self, *args, **kwargs):
+            filename = getattr(worker, "filename", None)
+            self.snapshot_file = filename
+            if kwargs.get("unit") != "B":
+                # snapshot_download's outer file-count bar.
+                kwargs["disable"] = True
+            elif filename is not None:
+                if not sys.stderr.isatty() or not filename.endswith((".bin", ".safetensors")):
+                    kwargs["disable"] = True
+                # Hub 0.24 can open the resumed HTTP bar before closing the old one.
+                old_bar = WeightProgress.active
+                if old_bar is not None and old_bar.snapshot_file == filename:
+                    old_bar.close()
+                bar_format = "  {desc}  {n_fmt}B  {rate_noinv_fmt}"
+                if kwargs.get("total"):
+                    bar_format = (
+                        "  {desc}  {percentage:3.0f}%  {n_fmt}B / {total_fmt}B"
+                        "  {rate_noinv_fmt}  ETA {remaining}"
+                    )
+                kwargs.update(
+                    desc=Path(filename).name, bar_format=bar_format, position=0,
+                    leave=False, file=sys.stderr, mininterval=0.5, dynamic_ncols=True,
+                )
+            super().__init__(*args, **kwargs)
+
+        def display(self, msg=None, pos=None):
+            if self.snapshot_file is None:
+                return super().display(msg, pos)
+            # tqdm holds its display lock here. Only one concurrent shard owns
+            # the line until its bar is cleared, then another can take over.
+            if WeightProgress.active is not None and WeightProgress.active is not self:
+                return False
+            WeightProgress.active = None if msg == "" else self
+            if msg is None:
+                msg = str(self)
+                if self.ncols:
+                    msg = disp_trim(msg, self.ncols)
+            return super().display(msg, pos)
+
+    # In Hub 0.24 the public tqdm_class controls only the outer file count.
+    # The HTTP byte bar is constructed in file_download (in utils.tqdm on
+    # later 0.x versions). Limit the override to a single snapshot call.
+    progress_module = file_download
+    if hasattr(file_download, "_get_progress_bar_context"):
+        progress_module = import_module("huggingface_hub.utils.tqdm")
+    snapshot_module = import_module("huggingface_hub._snapshot_download")
+
+    def download(**kwargs):
+        with _snapshot_display_lock:
+            previous_bar = progress_module.tqdm
+            download_file = snapshot_module.hf_hub_download
+
+            def download_named_file(*args, **file_kwargs):
+                # A mirror's signed URL may carry no filename. Use the repo
+                # path assigned to this worker rather than the HTTP bar label.
+                if file_kwargs.get("local_dir") != kwargs["local_dir"]:
+                    return download_file(*args, **file_kwargs)
+                worker.filename = file_kwargs["filename"]
+                try:
+                    return download_file(*args, **file_kwargs)
+                finally:
+                    del worker.filename
+
+            snapshot_module.hf_hub_download = download_named_file
+            progress_module.tqdm = WeightProgress
+            try:
+                return snapshot_download(tqdm_class=WeightProgress, **kwargs)
+            finally:
+                progress_module.tqdm = previous_bar
+                snapshot_module.hf_hub_download = download_file
+                WeightProgress.active = None
+
+    return download
+
+
 def download_model(
     repo_id: str,
     output_dir: str,
@@ -90,6 +187,7 @@ def download_model(
     token: Optional[str] = None,
     force: bool = False,
     snapshot_downloader: Optional[Callable[..., str]] = None,
+    log_prefix: str = "",
 ) -> str:
     """Download a complete model, falling back to HF Mirror in auto mode."""
 
@@ -100,18 +198,11 @@ def download_model(
         except (OSError, ValueError, RuntimeError):
             pass
         else:
-            logger.info("Model already exists: %s", output_dir)
+            logger.info("%sReusing local model for %s", log_prefix, repo_id)
             return output_dir
 
     if snapshot_downloader is None:
-        try:
-            from huggingface_hub import snapshot_download
-        except ImportError as error:
-            raise RuntimeError(
-                "huggingface_hub is required; install it with "
-                "'pip install huggingface_hub'."
-            ) from error
-        snapshot_downloader = snapshot_download
+        snapshot_downloader = _load_snapshot_downloader()
 
     endpoints = {
         "auto": (OFFICIAL_ENDPOINT, MIRROR_ENDPOINT),
@@ -122,9 +213,10 @@ def download_model(
         raise ValueError("endpoint must be 'auto', 'official', or 'mirror'.")
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    errors = []
+    started = monotonic()
     for current_endpoint in endpoints:
-        logger.info("Downloading from %s...", current_endpoint)
+        host = urlsplit(current_endpoint).netloc
+        logger.info("%sDownloading %s (%s) from %s", log_prefix, repo_id, revision, host)
         try:
             snapshot_downloader(
                 repo_id=repo_id,
@@ -137,15 +229,21 @@ def download_model(
                 max_workers=4,
             )
             validate_model(output_dir)
-            logger.info("Model downloaded successfully: %s", output_dir)
+            logger.info(
+                "%sDownloaded and validated %s in %.1fs",
+                log_prefix, repo_id, monotonic() - started,
+            )
             return output_dir
-        except KeyboardInterrupt:
-            raise
         except Exception as error:
-            errors.append(f"{current_endpoint}: {error}")
-            logger.warning("Download failed from %s: %s", current_endpoint, error)
-
-    raise RuntimeError("All model download sources failed. " + " | ".join(errors))
+            detail = " ".join(str(error).splitlines())
+            if current_endpoint == endpoints[-1]:
+                raise RuntimeError(
+                    f"{log_prefix}{repo_id} ({revision}) from {host}: {detail}"
+                ) from error
+            logger.warning(
+                "%s%s failed, switching to %s: %s",
+                log_prefix, host, urlsplit(endpoints[-1]).netloc, detail,
+            )
 
 
 def download_selected_models(
@@ -186,23 +284,16 @@ def download_selected_models(
         }
         if snapshot_downloader is not None:
             download_kwargs["snapshot_downloader"] = snapshot_downloader
-        for selected_type in MODEL_TYPES:
+        for index, selected_type in enumerate(MODEL_TYPES, start=1):
             model_dir = root / MODEL_DIR_NAMES[selected_type]
-            try:
-                downloaded.append(
-                    download_model(
-                        MODEL_REPOS[selected_type],
-                        str(model_dir),
-                        **download_kwargs,
-                    )
+            downloaded.append(
+                download_model(
+                    MODEL_REPOS[selected_type],
+                    str(model_dir),
+                    log_prefix=f"[{index}/{len(MODEL_TYPES)}] ",
+                    **download_kwargs,
                 )
-            except KeyboardInterrupt:
-                raise
-            except Exception as error:
-                raise RuntimeError(
-                    f"Failed to download {selected_type} model "
-                    f"({MODEL_REPOS[selected_type]}): {error}"
-                ) from error
+            )
         return downloaded
 
     model_dir = output_dir or default_output_dir(model_type)

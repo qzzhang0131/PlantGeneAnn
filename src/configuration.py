@@ -38,6 +38,9 @@ class PipelineConfig:
     # Genomic-record filtering parameters
     min_chrom_length: int
 
+    # Model inference
+    deterministic: bool = False
+
     def __post_init__(self):
         """Validate and initialize configuration"""
         # Validate input file and model path exist
@@ -98,4 +101,5 @@ def build_pipeline_config_from_args(
         batch_size=args.batch_size,
         num_cpu_threads=num_cpu_threads,
         min_chrom_length=args.min_chromosome_size,
+        deterministic=getattr(args, "deterministic", False),
     )

@@ -21,13 +21,8 @@ def _decode_h5_string(value) -> str:
 
 # Per-window metadata columns
 
-# This dependency-neutral schema is the single source of truth for:
-#   * the on-disk chunk_N.tsv column order,
-#   * HuggingFace Datasets feature types, and
-#   * metadata retained for distributed inference/HDF5 writing.
-# Keep dtype names compatible with ``datasets.Value`` without importing the
-# comparatively heavy HuggingFace Datasets package from this shared module.
-CHUNK_TSV_SCHEMA: Tuple[Tuple[str, str], ...] = (
+# Window metadata shared by the Hugging Face chunks and the HDF5 writer.
+WINDOW_METADATA_SCHEMA: Tuple[Tuple[str, str], ...] = (
     ("global_window_index", "int64"),
     ("chrom_id", "string"),
     ("chrom_length", "int64"),
@@ -37,25 +32,13 @@ CHUNK_TSV_SCHEMA: Tuple[Tuple[str, str], ...] = (
     ("center_end", "int64"),
     ("chunk_id", "int64"),
     ("chunk_local_index", "int64"),
-    ("sequence", "string"),
 )
 
-CHUNK_TSV_COLUMNS: Tuple[str, ...] = tuple(
-    column_name for column_name, _ in CHUNK_TSV_SCHEMA
-)
-
-# Preserve the historical public list types while deriving their contents from
-# the canonical TSV schema.
 REQUIRED_METADATA_COLUMNS: List[str] = [
-    column_name
-    for column_name, _ in CHUNK_TSV_SCHEMA
-    if column_name != "sequence"
+    name for name, _ in WINDOW_METADATA_SCHEMA
 ]
-
 INTEGER_METADATA_COLUMNS: List[str] = [
-    column_name
-    for column_name, dtype_name in CHUNK_TSV_SCHEMA
-    if column_name != "sequence" and dtype_name == "int64"
+    name for name, dtype in WINDOW_METADATA_SCHEMA if dtype == "int64"
 ]
 
 # Per-base label definitions (15-state transcript-direction model)

@@ -181,6 +181,8 @@ Legacy 5-state caches cannot be converted to the current format and must be rege
 
 The public commands invoke Accelerate automatically. One process is normally used per visible GPU.
 
+Both prediction entry points use BF16 mixed precision. Pass `--deterministic` to enable strict PyTorch deterministic algorithms, which may reduce inference throughput. In this mode each worker inherits `CUBLAS_WORKSPACE_CONFIG=:4096:8` and uses deterministic cuDNN algorithms with benchmarking disabled. PyTorch raises an error for operations it identifies as nondeterministic when it has no deterministic implementation.
+
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 python run_annotator.py \
   --genome_file genome.fa.gz \
@@ -218,6 +220,7 @@ Multi-GPU acceleration applies primarily to model inference. FASTA processing, t
 | `--chunk_size` | integer | 3,200 | Number of windows per inference chunk |
 | `--batch_size` | integer | 16 | Per-process inference batch size |
 | `--num_processes` | integer | visible GPU count | Accelerate worker count |
+| `--deterministic` | flag | off | Enable strict deterministic algorithms for model inference |
 | `--cache_path` | path or `auto` | `auto` | Runtime cache directory |
 | `--min_chromosome_size` | integer | 40,960 | Minimum retained FASTA-record length |
 | `--min_intron_length` | integer | 20 | Minimum decoded intron length |
@@ -233,10 +236,11 @@ Multi-GPU acceleration applies primarily to model inference. FASTA processing, t
 | `-m`, `--model_path` | path | required | Local model directory |
 | `--cache_path` | path | required | Dedicated persistent working directory |
 | `--output_h5` | path | `<cache_path>/chromosome_predictions.h5` | Completed chromosome probability HDF5 |
-| `-c`, `--num_cpu_threads` | integer | process CPU affinity | Tokenization/DataLoader CPU budget |
+| `-c`, `--num_cpu_threads` | integer | process CPU affinity | CPU budget for inference processes and their DataLoader workers |
 | `--chunk_size` | integer | 3,200 | Number of windows per inference chunk |
 | `--batch_size` | integer | 16 | Per-process inference batch size |
 | `--num_processes` | integer | visible GPU count | Accelerate worker count |
+| `--deterministic` | flag | off | Enable strict deterministic algorithms for model inference |
 | `--min_chromosome_size` | integer | 40,960 | Minimum retained record length |
 | `-v`, `--verbose` | flag | off | Enable debug logging |
 
@@ -267,6 +271,8 @@ The public inference pipeline uses:
 - chunk size: 3,200 windows by default.
 
 Every FASTA record at least `--min_chromosome_size` bases long is processed, regardless of its identifier. Chromosome, scaffold, contig, alternate, haplotype, unplaced, and random records are not filtered by name. The center intervals tile each processed record continuously. A terminal window is aligned to the end of the record, and duplicate terminal overlap is removed during direct HDF5 writing. Every processed genomic base receives one prediction with no gaps.
+
+Inference preparation reads adjacent windows together from the indexed FASTA. For the released Caduceus tokenizers, it encodes the DNA block with a byte lookup table and writes fixed-length token IDs and window coordinates directly into Hugging Face Dataset chunks. Custom tokenizers encode the same windows directly. The preparation log includes gzip decompression time.
 
 ## Prediction Schema
 
@@ -378,7 +384,7 @@ With `--cache_path auto`, temporary data are created under `tmp/` and removed af
 
 ### Two-step prediction
 
-The final HDF5 is caller-owned and retained. Temporary sequence TSVs, tokenized Dataset chunks, Hugging Face runtime caches, and materialized/indexed FASTA runtime files are removed after prediction. Use a dedicated `--cache_path` to avoid mixing unrelated files with pipeline-managed artifacts.
+The final HDF5 is caller-owned and retained. Tokenized Dataset chunks, Hugging Face runtime caches, and materialized/indexed FASTA runtime files are removed after prediction. Use a dedicated `--cache_path` to avoid mixing unrelated files with pipeline-managed artifacts.
 
 ### Capacity planning
 

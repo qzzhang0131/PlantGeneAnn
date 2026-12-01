@@ -99,8 +99,8 @@ def main() -> None:
         type=int,
         default=None,
         help=(
-            "Total CPU thread budget shared by tokenization, DataLoader workers, "
-            "candidate scanning, and DAG decoding. Default: CPUs available to "
+            "Total CPU thread budget shared by window encoding, inference processes, "
+            "DataLoader workers, candidate scanning, and DAG decoding. Default: CPUs available to "
             "the current process affinity."
         ),
     )
@@ -115,6 +115,10 @@ def main() -> None:
     parser.add_argument(
         "--num_processes", type=int, default=None,
         help="Accelerate worker count; default uses visible GPUs.",
+    )
+    parser.add_argument(
+        "--deterministic", action="store_true",
+        help="Enable strict deterministic algorithms for model inference (default: off).",
     )
     parser.add_argument("--cache_path", default="auto", help="Cache directory (default:auto).")
     parser.add_argument(
@@ -194,3 +198,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+

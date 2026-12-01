@@ -82,7 +82,7 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help=(
-            "Total CPU thread budget shared by tokenization and per-rank "
+            "Total CPU thread budget for window encoding, inference processes, and their "
             "DataLoader workers. Default: CPUs available to the current "
             "process affinity."
         ),
@@ -101,6 +101,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chunk_size", type=int, default=DEFAULT_CHUNK_SIZE, help="Chunk size for sequence windows (default:%(default)s).")
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE, help="Inference batch size (default:%(default)s).")
     parser.add_argument("--num_processes", type=int, default=None, help="Accelerate worker processes.")
+    parser.add_argument(
+        "--deterministic", action="store_true",
+        help="Enable strict deterministic algorithms for model inference (default: off).",
+    )
     parser.add_argument(
         "--min_chromosome_size",
         type=int,
@@ -140,3 +144,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+

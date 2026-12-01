@@ -69,6 +69,7 @@ class GenomeAnnotator:
         num_chunks: int,
         batch_size: int,
         num_workers: int,
+        deterministic: bool = False,
     ):
         self.model_path = model_path
         self.cache_path = cache_path
@@ -79,6 +80,11 @@ class GenomeAnnotator:
         if self.num_workers < 0:
             raise ValueError("DataLoader num_workers cannot be negative.")
         configure_single_threaded_libraries()
+        if deterministic:
+            torch.use_deterministic_algorithms(True, warn_only=False)
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.deterministic = True
+
         # The pipeline uses a fixed 15-state label schema. Compatibility is
         # enforced against actual logits at inference time rather than by
         # reading or validating model configuration metadata.
@@ -147,8 +153,7 @@ class GenomeAnnotator:
     def _extract_window_metadata(self, datasets, chunk_number: int) -> Dict[str, np.ndarray]:
         """Extract per-window genomic metadata from a tokenized chunk.
         
-        ``SequenceExtractor`` writes these columns to ``chunk_N.tsv`` and
-        ``SequenceTokenizer`` preserves them in the HuggingFace Dataset. Persisting
+        The FASTA preparation stage stores these columns in each HF chunk. Keeping
         these values with the gathered predictions allows global rank zero to
         write each window directly into genomic-record coordinates, especially
         for multi-sequence FASTA/FNA inputs.
@@ -166,7 +171,7 @@ class GenomeAnnotator:
             raise ValueError(
                 f"Tokenized chunk {chunk_number} is missing required genomic "
                 f"metadata columns: {missing_columns}. Please regenerate the "
-                "cache with SequenceExtractor and SequenceTokenizer."
+                "cache with the prediction pipeline."
             )
 
         metadata: Dict[str, np.ndarray] = {}
@@ -489,6 +494,7 @@ class GenomeAnnotator:
             datasets.set_format(
                 type="torch",
                 columns=["input_ids", "chunk_local_index"],
+                dtype=torch.long,
             )
             dataloader = self._build_dataloader(datasets)
             prepared_dataloader = self.accelerator.prepare(dataloader)
@@ -566,6 +572,7 @@ if __name__ == '__main__':
     parser.add_argument("--num_chunks", type=int, required=True, help="Number of tokenized chunks.")
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE, help="The number of samples in a batch.")
     parser.add_argument("--num_workers", type=int, required=True, help="Derived DataLoader workers per Accelerate rank.")
+    parser.add_argument("--deterministic", action="store_true", help="Enable strict deterministic inference.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging.")
     args = parser.parse_args()
 
@@ -581,5 +588,6 @@ if __name__ == '__main__':
         num_chunks=args.num_chunks,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
+        deterministic=args.deterministic,
     )
     annotator.process()

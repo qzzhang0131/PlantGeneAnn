@@ -35,7 +35,7 @@ from .constants import PREDICTION_NUM_CLASSES, PREDICTION_NUM_STRANDS
 logger = logging.getLogger("PlantGeneAnn.src.runtime")
 
 FLOAT16_BYTES = 2
-DEFAULT_DISK_SAFETY_FACTOR = 1.20
+DEFAULT_DISK_SAFETY_FACTOR = 1.10
 RUNTIME_CACHE_RETRY_DELAYS = (0.2, 0.5, 1.0)
 SUBPROCESS_TERMINATION_GRACE_SECONDS = 5.0
 MAX_DATALOADER_WORKERS_PER_RANK = 4
@@ -549,7 +549,7 @@ def _terminate_subprocess_group(
         process.wait()
 
 
-def run_accelerate_subprocess(command: Sequence[str]) -> None:
+def run_accelerate_subprocess(command: Sequence[str], *, deterministic: bool = False) -> None:
     """Run Accelerate in an isolated process group and reap it on every failure.
 
     A launcher can exit after its main inference process is OOM-killed while
@@ -567,6 +567,9 @@ def run_accelerate_subprocess(command: Sequence[str]) -> None:
     elif os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
+    if deterministic:
+        # Set the workspace before Accelerate starts so every inference rank inherits it.
+        popen_kwargs["env"] = dict(os.environ, CUBLAS_WORKSPACE_CONFIG=":4096:8")
     process = subprocess.Popen(list(command), **popen_kwargs)
     previous_sigterm_handler = None
 
